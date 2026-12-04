@@ -99,3 +99,40 @@ test('without a TAPD integration the wizard goes from members straight to done',
   assert.equal(host().querySelector('.pw-dialog').dataset.pwStep, 'done');
   assert.equal(host().querySelector('[data-pw-summary="tapd"]'), null);
 });
+
+test('project wizard remembers the last Git host and repo and drops the GitHub-only placeholder', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  app.router.get('/api/users/1/git-http-credentials', [
+    { id: 'gl-cred', name: 'Corp GitLab', platform: 'gitlab', host: 'gitlab.example.org' },
+  ]);
+  app.router.post('/api/projects', (call) => ({ ...call.body, id: 'p1', key: 'WC' }));
+  app.router.post('/api/repositories', (call) => ({ ...call.body, id: 'repo-new' }));
+  app.router.put('/api/projects', (call) => call.body);
+  app.evaluate(`
+    state.currentUser={id:1,loginName:'owner',chineseName:'Owner'};
+    state.data.users=[state.currentUser];
+    state.data.workflows.push({id:'generic-backend-delivery',name:'通用后端交付 LOOP',generic:true});
+    localStorage.setItem('loopforge:project-repo:1', JSON.stringify({host:'gitlab.example.org',url:'https://gitlab.example.org/team/service.git'}));
+    openProjectWizard();
+  `);
+  const host = () => app.document.querySelector('#projectWizard');
+  const input = (name, value) => {
+    const el = host().querySelector(`[name="${name}"]`);
+    el.value = value;
+    el.dispatchEvent(new app.window.Event('input', { bubbles: true }));
+  };
+  input('name', 'Web Console');
+  host().querySelector('[data-pw-action="next"]').click();
+  await settle(8);
+  assert.equal(host().querySelector('[name="repoUrl"]').value, 'https://gitlab.example.org/team/service.git');
+  assert.equal(host().querySelector('[data-git-repo-host]').value, 'gl-cred');
+  assert.equal(host().querySelector('[name="repoUrl"]').placeholder, 'https://gitlab.example.org/owner/repo');
+  assert.doesNotMatch(host().querySelector('[name="repoUrl"]').placeholder, /github\.com/);
+  host().querySelector('[data-pw-action="add-repo"]').click();
+  await settle(8);
+  const memory = JSON.parse(app.evaluate("localStorage.getItem('loopforge:project-repo:1')"));
+  assert.equal(memory.host, 'gitlab.example.org');
+  assert.equal(memory.url, 'https://gitlab.example.org/team/service.git');
+  assert.match(host().textContent, /已绑定 1 个/);
+});

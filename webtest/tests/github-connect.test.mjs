@@ -92,33 +92,91 @@ test('GitHub device code uses the Clipboard API in secure contexts', async (t) =
   assert.deepEqual(execCalls, []);
 });
 
-test('GitHub repository picker loads pages, filters names, and fills the actual default branch', async (t) => {
+test('repository picker follows configured Git hosts, lists per host, and states the manual fallback', async (t) => {
   const app = await loadApp();
   t.after(app.close);
-  app.router.get('/api/auth/github/repositories?page=1', { repositories: [{ full_name: 'team/private', html_url: 'https://github.com/team/private', default_branch: 'develop', private: true }], hasMore: true });
-  app.router.get('/api/auth/github/repositories?page=2', { repositories: [{ full_name: 'me/public', html_url: 'https://github.com/me/public', default_branch: 'trunk', private: false }], hasMore: false });
+  app.router.get('/api/users/1/git-http-credentials', [
+    { id: 'gh-cred', name: 'GitHub', platform: 'github', host: 'github.com' },
+    { id: 'gl-cred', name: 'Corp GitLab', platform: 'gitlab', host: 'gitlab.example.org' },
+    { id: 'plain-cred', name: 'Plain', platform: 'other', host: 'git.example.org' },
+  ]);
+  app.router.get('/api/users/1/git-http-credentials/gh-cred/repositories?page=1', { repositories: [{ full_name: 'team/private', html_url: 'https://github.com/team/private', default_branch: 'develop', private: true }], hasMore: true });
+  app.router.get('/api/users/1/git-http-credentials/gh-cred/repositories?page=2', { repositories: [{ full_name: 'me/public', html_url: 'https://github.com/me/public', default_branch: 'trunk', private: false }], hasMore: false });
+  app.router.get('/api/users/1/git-http-credentials/gl-cred/repositories?page=1', { repositories: [{ full_name: 'team/service', html_url: 'https://gitlab.example.org/team/service', default_branch: 'main', private: true }], hasMore: false });
   app.evaluate(`
     state.currentUser={id:1,loginName:'owner'};
-    const host=document.createElement('div');host.id='github-picker-test';document.body.append(host);
-    state.data.users=[{id:1,gitHubCredentialConfigured:true}];
-    mountGitHubRepoPicker(host,repository=>{window.githubSelected=repository});
+    const host=document.createElement('div');host.id='git-picker-test';document.body.append(host);
+    mountGitRepoPicker(host,repository=>{window.githubSelected=repository});
   `);
-  const host = app.document.querySelector('#github-picker-test');
-  host.querySelector('[data-github-load]').click();
+  const host = app.document.querySelector('#git-picker-test');
+  await settle(5);
+  const hosts = host.querySelector('[data-git-repo-host]');
+  assert.equal(hosts.options.length, 4); // manual + three configured hosts
+  assert.equal(hosts.value, 'gh-cred');  // github.com stays the default when configured
+  host.querySelector('[data-git-repo-load]').click();
   await settle(5);
   assert.match(host.textContent, /team\/private · 私有/);
-  host.querySelector('[data-github-more]').click();
+  host.querySelector('[data-git-repo-more]').click();
   await settle(5);
-  const search = host.querySelector('[data-github-search]');
+  const search = host.querySelector('[data-git-repo-search]');
   search.value = 'me/';
   search.dispatchEvent(new app.window.Event('input'));
-  const select = host.querySelector('[data-github-repo]');
+  const select = host.querySelector('[data-git-repo-select]');
   assert.equal(select.options.length, 2);
   select.options[1].selected = true;
   select.dispatchEvent(new app.window.Event('change'));
   assert.equal(app.window.githubSelected.full_name, 'me/public');
   assert.equal(app.window.githubSelected.default_branch, 'trunk');
-  assert.equal(host.querySelector('[data-github-more]'), null);
+  assert.equal(host.querySelector('[data-git-repo-more]'), null);
+
+  hosts.value = 'gl-cred';
+  hosts.dispatchEvent(new app.window.Event('change'));
+  assert.match(host.querySelector('[data-git-repo-load]').textContent, /gitlab\.example\.org 的仓库/);
+  host.querySelector('[data-git-repo-load]').click();
+  await settle(5);
+  assert.match(host.textContent, /team\/service/);
+
+  hosts.value = 'plain-cred';
+  hosts.dispatchEvent(new app.window.Event('change'));
+  assert.match(host.textContent, /该平台暂不支持列出仓库/);
+  assert.equal(host.querySelector('[data-git-repo-load]'), null);
+
+  hosts.value = '@manual';
+  hosts.dispatchEvent(new app.window.Event('change'));
+  assert.match(host.textContent, /请直接填写仓库地址/);
+});
+
+test('repository picker prefers the remembered host and offers connect only without credentials', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  app.router.get('/api/users/1/git-http-credentials', [
+    { id: 'gh-cred', name: 'GitHub', platform: 'github', host: 'github.com' },
+    { id: 'gl-cred', name: 'Corp GitLab', platform: 'gitlab', host: 'gitlab.example.org' },
+  ]);
+  app.router.get('/api/auth/github', { enabled: true });
+  app.evaluate(`
+    state.currentUser={id:1,loginName:'owner'};
+    window.gitPickerHosts=[];
+    const host=document.createElement('div');host.id='git-remembered-test';document.body.append(host);
+    mountGitRepoPicker(host,()=>{},{rememberedHost:'gitlab.example.org',onHostChange:cred=>{window.gitPickerHosts.push(cred&&cred.host)}});
+  `);
+  const host = app.document.querySelector('#git-remembered-test');
+  await settle(5);
+  assert.equal(host.querySelector('[data-git-repo-host]').value, 'gl-cred');
+  assert.equal(app.evaluate('window.gitPickerHosts.join()'), 'gitlab.example.org');
+  assert.equal(host.querySelector('[data-github-connect]'), null); // connect only when github.com is unconfigured
+
+  const empty = await loadApp();
+  t.after(empty.close);
+  empty.evaluate(`
+    state.currentUser={id:1,loginName:'owner'};
+    const host=document.createElement('div');host.id='git-empty-test';document.body.append(host);
+    mountGitRepoPicker(host,()=>{});
+  `);
+  const emptyHost = empty.document.querySelector('#git-empty-test');
+  await settle(5);
+  assert.notEqual(emptyHost.querySelector('[data-github-connect]'), null);
+  assert.match(emptyHost.textContent, /访问令牌可在个人配置中按主机保存/);
 });
 
 test('GitHub setup keeps deployment configuration out of personal authorization', async (t) => {

@@ -94,47 +94,86 @@ async function startGitHubConnect(host){
   }catch(error){fail(error)}
 }
 
-function mountGitHubRepoPicker(host,onSelect){
+function listableGitPlatform(platform){return platform==='github'||platform==='gitlab'}
+
+// The repository picker follows the hosts configured in personal settings:
+// GitHub keeps its OAuth connect flow, GitLab hosts list their repositories
+// with the saved token, and anything else falls back to the manual address
+// input with the reason stated inline.
+function mountGitRepoPicker(host,onSelect,options={}){
   if(!host)return;
-  const connected=!!userById(state.currentUser?.id)?.gitHubCredentialConfigured;
-  host.innerHTML=(connected?'':githubConnectHTML())+`<button type="button" class="button ghost small" data-github-load${connected?'':' hidden'}>选择我的 GitHub 仓库</button><p data-github-repo-hint${connected?' hidden':''}>连接后可选择自己的仓库；公开仓库也可直接填写地址。访问令牌可在个人配置中设置。</p><div data-github-repo-list></div>`;
-  hydrateGitHubConnections(host);
-  const load=host.querySelector('[data-github-load]'),list=host.querySelector('[data-github-repo-list]');
-  let repositories=[],page=1,busy=false;
-  const paint=hasMore=>{
-    list.innerHTML='<label class="pa-field"><span>搜索已加载的仓库</span><input class="pa-input" type="search" data-github-search placeholder="仓库名 / 组织名"></label><label class="pa-field"><span>选择仓库</span><select class="pa-input" data-github-repo aria-label="我的 GitHub 仓库"><option value="">请选择仓库</option></select></label><p data-github-repo-empty hidden>未找到仓库，可手动填写地址；组织仓库可能需要管理员批准授权。</p>'+(hasMore?'<button type="button" class="button ghost small" data-github-more>加载更多仓库</button>':'');
-    const select=list.querySelector('[data-github-repo]'),search=list.querySelector('[data-github-search]'),empty=list.querySelector('[data-github-repo-empty]');
-    const filter=()=>{
-      select.replaceChildren(new Option('请选择仓库',''));
-      const visible=repositories.filter(repo=>repo.full_name.toLowerCase().includes(search.value.toLowerCase()));
-      for(const repository of visible){const option=document.createElement('option');option.value=repository.full_name;option.textContent=repository.full_name+(repository.private?' · 私有':'');select.append(option)}
-      empty.hidden=visible.length>0;
+  const actor=Number(state.currentUser?.id);
+  const renderManual=withConnect=>{
+    host.innerHTML=(withConnect?githubConnectHTML():'')+'<p data-git-repo-note>可直接填写仓库地址；访问令牌可在个人配置中按主机保存，保存后这里会按主机列出仓库。</p><div data-git-repo-pane></div>';
+    if(withConnect)hydrateGitHubConnections(host);
+    options.onHostChange?.(null);
+  };
+  host.innerHTML='<p data-git-repo-note role="status">正在读取个人配置的 Git 主机…</p>';
+  api(`/api/users/${encodeURIComponent(actor)}/git-http-credentials`,{silent:true}).then(credentials=>{
+    if(!host.isConnected||Number(state.currentUser?.id)!==actor)return;
+    const saved=Array.isArray(credentials)?credentials:[];
+    // Plain HTTP instances and the platform-managed credential stay out of
+    // the picker: neither offers a repository listing.
+    const creds=saved.filter(cred=>cred&&!cred.managed&&!String(cred.host||'').startsWith('http://'));
+    if(!creds.length)return renderManual(!saved.some(cred=>cred?.host==='github.com'));
+    host.innerHTML=`<label class="pa-field"><span>仓库来源</span><select class="pa-input" data-git-repo-host aria-label="仓库来源主机"><option value="@manual">手动输入地址</option>${creds.map(cred=>`<option value="${escapeHTML(cred.id)}">${escapeHTML(cred.name||cred.host)} · ${escapeHTML(cred.host)}</option>`).join('')}</select></label><p data-git-repo-note hidden></p><div data-git-repo-pane></div>`;
+    const select=host.querySelector('[data-git-repo-host]'),note=host.querySelector('[data-git-repo-note]'),pane=host.querySelector('[data-git-repo-pane]');
+    let repositories=[],page=1,busy=false,active=null;
+    const paint=hasMore=>{
+      pane.innerHTML='<label class="pa-field"><span>搜索已加载的仓库</span><input class="pa-input" type="search" data-git-repo-search placeholder="仓库名 / 组织名"></label><label class="pa-field"><span>选择仓库</span><select class="pa-input" data-git-repo-select aria-label="我的仓库"><option value="">请选择仓库</option></select></label><p data-git-repo-empty hidden>未找到仓库，可手动填写地址；组织仓库可能需要管理员批准授权。</p>'+(hasMore?'<button type="button" class="button ghost small" data-git-repo-more>加载更多仓库</button>':'');
+      const list=pane.querySelector('[data-git-repo-select]'),search=pane.querySelector('[data-git-repo-search]'),empty=pane.querySelector('[data-git-repo-empty]');
+      const filter=()=>{
+        list.replaceChildren(new Option('请选择仓库',''));
+        const visible=repositories.filter(repo=>String(repo.full_name||'').toLowerCase().includes(search.value.toLowerCase()));
+        for(const repository of visible){const option=document.createElement('option');option.value=repository.full_name;option.textContent=repository.full_name+(repository.private?' · 私有':'');list.append(option)}
+        empty.hidden=visible.length>0;
+      };
+      search.oninput=filter;
+      list.onchange=()=>{const repository=repositories.find(repo=>repo.full_name===list.value);if(repository)onSelect(repository)};
+      const more=pane.querySelector('[data-git-repo-more]');if(more)more.onclick=()=>fetchPage(page+1);
+      filter();
     };
-    search.oninput=filter;
-    select.onchange=()=>{const repository=repositories.find(repo=>repo.full_name===select.value);if(repository)onSelect(repository)};
-    const more=list.querySelector('[data-github-more]');if(more)more.onclick=()=>fetchPage(page+1);
-    filter();
-  };
-  const fetchPage=async requested=>{
-    if(busy)return;
-    busy=true;load.disabled=true;
-    const actor=Number(state.currentUser?.id);
-    const more=list.querySelector('[data-github-more]');if(more)more.disabled=true;
-    try{
-      const result=await api('/api/auth/github/repositories?page='+requested);
-      if(!host.isConnected||Number(state.currentUser?.id)!==actor)return;
-      page=requested;repositories=requested===1?result.repositories:repositories.concat(result.repositories);
-      paint(result.hasMore);
-    }catch(error){list.textContent=error.message}
-    finally{busy=false;load.disabled=false;if(more)more.disabled=false}
-  };
-  load.onclick=()=>fetchPage(1);
-  host.addEventListener('github-connected',()=>{
-    host.querySelector('[data-github-connect]')?.remove();
-    host.querySelector('[data-github-repo-hint]').hidden=true;
-    load.hidden=false;
-    fetchPage(1);
-  });
+    const fetchPage=async requested=>{
+      if(!active||busy)return;
+      busy=true;
+      const load=pane.querySelector('[data-git-repo-load]'),more=pane.querySelector('[data-git-repo-more]');
+      if(load)load.disabled=true;if(more)more.disabled=true;
+      try{
+        const result=await api(`/api/users/${encodeURIComponent(actor)}/git-http-credentials/${encodeURIComponent(active.id)}/repositories?page=${requested}`,{silent:true});
+        if(!host.isConnected||Number(state.currentUser?.id)!==actor)return;
+        page=requested;repositories=requested===1?result.repositories||[]:repositories.concat(result.repositories||[]);
+        paint(!!result.hasMore);
+      }catch(error){pane.textContent=error.message||'暂时无法列出仓库，请手动填写地址。'}
+      finally{busy=false;if(load?.isConnected)load.disabled=false;if(more?.isConnected)more.disabled=false}
+    };
+    const renderFor=cred=>{
+      active=cred;repositories=[];page=1;
+      if(!cred){
+        pane.innerHTML='';
+        note.hidden=false;
+        note.textContent='请直接填写仓库地址。';
+        options.onHostChange?.(null);
+        return;
+      }
+      if(!listableGitPlatform(cred.platform)){
+        pane.innerHTML='';
+        note.hidden=false;
+        note.textContent='该平台暂不支持列出仓库，请手动填写地址。';
+        options.onHostChange?.(cred);
+        return;
+      }
+      note.hidden=true;
+      pane.innerHTML=`<div><button type="button" class="button ghost small" data-git-repo-load>选择 ${escapeHTML(cred.host)} 的仓库</button></div>`;
+      pane.querySelector('[data-git-repo-load]').onclick=()=>fetchPage(1);
+      options.onHostChange?.(cred);
+    };
+    const remembered=options.rememberedHost?creds.find(cred=>cred.host===options.rememberedHost):null;
+    const initial=remembered||creds.find(cred=>cred.host==='github.com')||creds[0];
+    select.value=initial?initial.id:'@manual';
+    select.onchange=()=>renderFor(creds.find(cred=>cred.id===select.value)||null);
+    renderFor(initial||null);
+  }).catch(()=>{if(host.isConnected)renderManual(true)});
+  host.addEventListener('github-connected',()=>mountGitRepoPicker(host,onSelect,options),{once:true});
 }
 
 document.addEventListener('click',event=>{
